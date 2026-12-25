@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
 """
-𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ — 100% Private Telegram GitHub Repository Manager
+𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ v2.0 — Multi-User Telegram GitHub Manager Bot
 Built for EGO NETWORKS (@EGOxCORE)
 
 Features:
-- Strict OWNER_ID lock (all other users rejected)
-- Browse public/private repos & folders, create repos, switch branch
-- Smart file upload & 1-tap Replace (auto-strips phone duplicate suffixes like " (1)")
-- Bulk .zip upload -> SINGLE atomic commit (Git Tree API)
-- Optional [skip ci] toggle on commits
-- Download, Rename, Delete files inline
-- GitHub Actions workflow trigger & status checker
-- Built-in lightweight HTTP health server for Render / Koyeb free tier
+- Multi-User Login: Every Telegram user connects their own GitHub token safely
+  (token message auto-deleted immediately; stored encrypted-at-rest in SQLite).
+- Full Repository Dashboard (Files, Upload Queue, New File, Branches, Commits,
+  Issues, Pull Requests, Actions, Releases, Collaborators, README, Star, Fork,
+  ZIP Download, Settings, Open on GitHub).
+- Bulk Pending Upload Queue: Send multiple files or a .zip -> "+N pending" ->
+  commit ALL files in ONE atomic commit via Git Tree API (auto-cleans "(1)" suffixes).
+- Zero extra Termux dependencies (uses stdlib sqlite3, hashlib, hmac, zipfile).
+- Optional [skip ci] toggle per user.
+- Built-in lightweight HTTP health server for Render / Koyeb free tier.
 """
 
-import asyncio
 import base64
+import hashlib
+import hmac
 import io
+import json
 import logging
 import os
 import re
+import secrets
+import sqlite3
 import threading
 import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -41,64 +47,191 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
-log = logging.getLogger("EGO-GITBOT")
+log = logging.getLogger("EGO-GITBOT-V2")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
-OWNER_ID_RAW = os.getenv("OWNER_ID", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
+DB_PATH = os.getenv("DB_PATH", "ego_gitbot.db")
+SECRET_FILE = os.getenv("SECRET_FILE", ".ego_gitbot_secret")
 
-if not BOT_TOKEN or not GITHUB_TOKEN or not OWNER_ID_RAW:
-    raise SystemExit("ERROR: Set BOT_TOKEN, GITHUB_TOKEN, and OWNER_ID environment variables first.")
-
-try:
-    OWNER_ID = int(OWNER_ID_RAW)
-except ValueError:
-    raise SystemExit("ERROR: OWNER_ID must be a numeric Telegram user ID.")
+if not BOT_TOKEN:
+    raise SystemExit("ERROR: Set BOT_TOKEN environment variable first.")
 
 GH_API = "https://api.github.com"
 
-# In-memory owner session state
-STATE = {
-    "owner_login": None,
-    "repo": None,        # e.g. "MrXjatav/dukey-app"
-    "branch": "main",
-    "path": "",          # e.g. "api"
-    "skip_ci": False,
-    "awaiting": None,    # None | "new_repo" | "rename_file" | "new_folder_path"
-    "rename_target": None,
-    "cached_repos": [],
-    "cached_entries": [],
-}
+# ---------------------------------------------------------------------------
+# Lightweight Stdlib At-Rest Token Encryption + SQLite Storage
+# ---------------------------------------------------------------------------
+def _load_master_key() -> bytes:
+    env_key = os.getenv("MASTER_SECRET", "").strip()
+    if env_key:
+        return hashlib.sha256(env_key.encode("utf-8")).digest()
+    if os.path.exists(SECRET_FILE):
+        with open(SECRET_FILE, "rb") as f:
+            raw = f.read().strip()
+            if len(raw) >= 32:
+                return hashlib.sha256(raw).digest()
+    raw = secrets.token_bytes(32)
+    with open(SECRET_FILE, "wb") as f:
+        f.write(raw)
+    try:
+        os.chmod(SECRET_FILE, 0o600)
+    except Exception:
+        pass
+    return hashlib.sha256(raw).digest()
+
+
+MASTER_KEY = _load_master_key()
+
+
+def _keystream(nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        block = hmac.new(MASTER_KEY, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        out.extend(block)
+        counter += 1
+    return bytes(out[:length])
+
+
+def encrypt_token(plain: str) -> str:
+    data = plain.encode("utf-8")
+    nonce = secrets.token_bytes(16)
+    ks = _keystream(nonce, len(data))
+    ct = bytes(a ^ b for a, b in zip(data, ks))
+    tag = hmac.new(MASTER_KEY, nonce + ct, hashlib.sha256).digest()[:16]
+    return base64.urlsafe_b64encode(nonce + tag + ct).decode("ascii")
+
+
+def decrypt_token(blob: str) -> str:
+    raw = base64.urlsafe_b64decode(blob.encode("ascii"))
+    nonce, tag, ct = raw[:16], raw[16:32], raw[32:]
+    expected = hmac.new(MASTER_KEY, nonce + ct, hashlib.sha256).digest()[:16]
+    if not hmac.compare_digest(tag, expected):
+        raise ValueError("Token integrity check failed")
+    ks = _keystream(nonce, len(ct))
+    return bytes(a ^ b for a, b in zip(ct, ks)).decode("utf-8")
+
+
+def init_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                gh_login TEXT,
+                enc_token TEXT NOT NULL,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.commit()
+
+
+def save_user_token(user_id: int, gh_login: str, token: str):
+    enc = encrypt_token(token)
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO users (user_id, gh_login, enc_token, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(user_id) DO UPDATE SET
+              gh_login=excluded.gh_login,
+              enc_token=excluded.enc_token,
+              updated_at=CURRENT_TIMESTAMP
+            """,
+            (user_id, gh_login, enc),
+        )
+        conn.commit()
+
+
+def get_user_record(user_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT gh_login, enc_token FROM users WHERE user_id=?", (user_id,)
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        return {"login": row[0], "token": decrypt_token(row[1])}
+    except Exception:
+        return None
+
+
+def delete_user_record(user_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        conn.commit()
+
+
+def count_users() -> int:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
+    return int(row[0] if row else 0)
+
+
+# Per-user in-memory UI/session state
+SESSIONS: dict[int, dict] = {}
+
+
+def get_sess(uid: int) -> dict:
+    if uid not in SESSIONS:
+        SESSIONS[uid] = {
+            "repo": None,
+            "branch": "main",
+            "path": "",
+            "skip_ci": False,
+            "awaiting": None,
+            "temp": {},
+            "pending_files": [],  # list of {"path": str, "bytes": bytes}
+            "cached_repos": [],
+            "cached_entries": [],
+            "cached_branches": [],
+            "cached_issues": [],
+            "cached_wfs": [],
+        }
+    return SESSIONS[uid]
 
 
 def clean_filename(name: str) -> str:
-    """Remove phone download duplicate markers like 'index (1).html' -> 'index.html'."""
     name = name.strip().replace("\\", "/").split("/")[-1]
     name = re.sub(r"\s*\(\d+\)(?=\.[^.]+$|$)", "", name)
     name = re.sub(r"\s+", " ", name).strip()
     return name
 
 
-def is_owner(update: Update) -> bool:
-    user = update.effective_user
-    return bool(user and user.id == OWNER_ID)
+def esc(text) -> str:
+    return (
+        str(text or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
 
 
-def gh_headers() -> dict:
+def gh_headers(token: str) -> dict:
     return {
-        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "EGO-GitBot/1.0",
+        "User-Agent": "EGO-GitBot/2.0",
     }
 
 
-async def gh_request(method: str, path: str, json_body: dict = None, params: dict = None, raw: bool = False):
+async def gh_req(
+    token: str,
+    method: str,
+    path: str,
+    json_body: dict = None,
+    params: dict = None,
+    raw: bool = False,
+):
     url = f"{GH_API}{path}"
-    timeout = aiohttp.ClientTimeout(total=45)
+    timeout = aiohttp.ClientTimeout(total=50)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.request(method, url, headers=gh_headers(), json=json_body, params=params) as resp:
+        async with session.request(
+            method, url, headers=gh_headers(token), json=json_body, params=params, allow_redirects=True
+        ) as resp:
             if raw:
                 return resp.status, await resp.read()
             if resp.status == 204:
@@ -106,115 +239,164 @@ async def gh_request(method: str, path: str, json_body: dict = None, params: dic
             try:
                 data = await resp.json()
             except Exception:
-                data = {"message": (await resp.text())[:240]}
+                data = {"message": (await resp.text())[:260]}
             return resp.status, data
 
 
-def make_commit_msg(msg: str) -> str:
-    return f"{msg} [skip ci]" if STATE["skip_ci"] and "[skip ci]" not in msg else msg
+def commit_msg(sess: dict, msg: str) -> str:
+    return f"{msg} [skip ci]" if sess.get("skip_ci") and "[skip ci]" not in msg else msg
 
 
-def main_menu_text() -> str:
-    repo = STATE["repo"] or "Not Selected"
-    folder = f"/{STATE['path']}" if STATE["path"] else "/ (root)"
-    skip_state = "ON ✅" if STATE["skip_ci"] else "OFF"
+# ---------------------------------------------------------------------------
+# UI Builders
+# ---------------------------------------------------------------------------
+def home_text(user_rec: dict | None, sess: dict) -> str:
+    if not user_rec:
+        return (
+            "✦ <b>𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ v2.0 — 𝐌ᴜʟᴛɪ-𝐔sᴇʀ 𝐌ᴀɴᴀɢᴇʀ</b> ✦\n\n"
+            "Manage your GitHub repositories, upload files/ZIPs, trigger Actions, "
+            "issues, PRs, releases, and more — directly from Telegram.\n\n"
+            "🔒 <i>Your token is stored encrypted per-user &amp; your login message is auto-deleted.</i>\n\n"
+            "Tap <b>🔑 Connect GitHub</b> below to get started!\n\n"
+            "<b>© 2026 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋs • @EGOxCORE</b>"
+        )
+    repo_line = f"<code>{esc(sess['repo'])}</code>" if sess.get("repo") else "<i>None selected</i>"
+    skip_lbl = "ON ✅" if sess.get("skip_ci") else "OFF"
     return (
-        "✦ <b>𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ — 𝐏ʀɪᴠᴀᴛᴇ 𝐌ᴀɴᴀɢᴇʀ</b> ✦\n\n"
-        f"▸ <b>𝐀ᴄᴄᴏᴜɴᴛ:</b> <code>@{STATE['owner_login'] or 'Loading...'}</code>\n"
-        f"▸ <b>𝐑ᴇᴘᴏ:</b> <code>{repo}</code>\n"
-        f"▸ <b>𝐁ʀᴀɴᴄʜ:</b> <code>{STATE['branch']}</code>\n"
-        f"▸ <b>𝐅ᴏʟᴅᴇʀ:</b> <code>{folder}</code>\n"
-        f"▸ <b>[skip ci]:</b> <code>{skip_state}</code>\n\n"
-        "<i>Send any file directly to upload/replace it, or send a .zip for 1-commit bulk upload.</i>\n\n"
+        "✦ <b>𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ v2.0 — 𝐆ɪᴛ𝐇ᴜʙ 𝐌ᴀɴᴀɢᴇʀ</b> ✦\n\n"
+        f"▸ <b>𝐀ᴄᴄᴏᴜɴᴛ:</b> <code>@{esc(user_rec['login'])}</code>\n"
+        f"▸ <b>𝐑ᴇᴘᴏ:</b> {repo_line}\n"
+        f"▸ <b>𝐁ʀᴀɴᴄʜ:</b> <code>{esc(sess['branch'])}</code>\n"
+        f"▸ <b>[skip ci]:</b> <code>{skip_lbl}</code>\n\n"
         "<b>© 2026 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋs • @EGOxCORE</b>"
     )
 
 
-def main_menu_kb() -> InlineKeyboardMarkup:
-    skip_lbl = "[skip ci]: ON" if STATE["skip_ci"] else "[skip ci]: OFF"
+def home_kb(user_rec: dict | None, sess: dict) -> InlineKeyboardMarkup:
+    if not user_rec:
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔑 Connect GitHub Token", callback_data="login")],
+            [InlineKeyboardButton("❓ How to Get Token", callback_data="token_help")],
+        ])
     rows = [
         [
-            InlineKeyboardButton("📂 My Repos", callback_data="repos:0"),
+            InlineKeyboardButton("📂 Repositories", callback_data="repos:0"),
             InlineKeyboardButton("➕ New Repo", callback_data="new_repo"),
-        ],
+        ]
     ]
-    if STATE["repo"]:
-        rows.append([
-            InlineKeyboardButton("🗂 Browse Files", callback_data="browse:"),
-            InlineKeyboardButton("⚡ Actions", callback_data="actions"),
-        ])
+    if sess.get("repo"):
+        rows.append([InlineKeyboardButton("🧰 Open Repo Dashboard", callback_data="repo_dash")])
+    skip_lbl = "[skip ci]: ON" if sess.get("skip_ci") else "[skip ci]: OFF"
     rows.append([
         InlineKeyboardButton(f"🔕 {skip_lbl}", callback_data="toggle_skip_ci"),
-        InlineKeyboardButton("🔄 Refresh", callback_data="home"),
+        InlineKeyboardButton("🔄 Switch Token", callback_data="login"),
     ])
     rows.append([
-        InlineKeyboardButton("❓ Help", callback_data="help"),
+        InlineKeyboardButton("🚪 Logout", callback_data="logout"),
+        InlineKeyboardButton("❓ Help", callback_data="token_help"),
     ])
     return InlineKeyboardMarkup(rows)
 
 
-async def ensure_owner_login():
-    if STATE["owner_login"]:
-        return
-    st, data = await gh_request("GET", "/user")
-    if st == 200 and isinstance(data, dict):
-        STATE["owner_login"] = data.get("login", "unknown")
+async def render_repo_dashboard(msg_target, uid: int, edit: bool = True):
+    rec = get_user_record(uid)
+    if not rec:
+        return await _send_or_edit(msg_target, home_text(None, get_sess(uid)), home_kb(None, get_sess(uid)), edit)
+    sess = get_sess(uid)
+    if not sess.get("repo"):
+        return await show_repos(msg_target, uid, 0, edit=edit)
 
+    st, r = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}")
+    if st != 200 or not isinstance(r, dict):
+        return await _send_or_edit(
+            msg_target,
+            f"❌ Could not load repo (HTTP {st}): {esc(r.get('message', ''))}",
+            home_kb(rec, sess),
+            edit,
+        )
 
-async def reject_non_owner(update: Update):
-    if update.callback_query:
-        await update.callback_query.answer("⛔ Private Owner-Only Bot.", show_alert=True)
-    elif update.effective_message:
-        await update.effective_message.reply_text("⛔ <b>Access Denied.</b> This bot is locked to its owner.")
+    vis = "🔒 Private" if r.get("private") else "🌐 Public"
+    desc = esc(r.get("description") or "— no description —")
+    stars = r.get("stargazers_count", 0)
+    forks = r.get("forks_count", 0)
+    issues = r.get("open_issues_count", 0)
+    updated = str(r.get("updated_at", "")).replace("T", " ")[:16]
+    html_url = r.get("html_url", f"https://github.com/{sess['repo']}")
 
-
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return await reject_non_owner(update)
-    STATE["awaiting"] = None
-    await ensure_owner_login()
-    await update.effective_message.reply_text(
-        main_menu_text(),
-        parse_mode=ParseMode.HTML,
-        reply_markup=main_menu_kb(),
+    text = (
+        f"🧰 <b>{esc(r.get('full_name', sess['repo']))}</b>\n"
+        f"{desc}\n\n"
+        f"{vis} • ⭐ {stars} • 🍴 {forks} • 🐛 {issues}\n"
+        f"🌿 Branch: <code>{esc(sess['branch'])}</code>\n"
+        f"🕒 Updated: <code>{updated}</code>"
     )
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🗂 Files", callback_data="browse:"),
+            InlineKeyboardButton("⬆️ Upload", callback_data="upload_mode"),
+        ],
+        [
+            InlineKeyboardButton("📝 New file", callback_data="new_file"),
+            InlineKeyboardButton("🌿 Branches", callback_data="branches"),
+            InlineKeyboardButton("📋 Commits", callback_data="commits"),
+        ],
+        [
+            InlineKeyboardButton("🐛 Issues", callback_data="issues"),
+            InlineKeyboardButton("🔀 Pull reqs", callback_data="prs"),
+            InlineKeyboardButton("⚡ Actions", callback_data="actions"),
+        ],
+        [
+            InlineKeyboardButton("🏷 Releases", callback_data="releases"),
+            InlineKeyboardButton("👥 Collabs", callback_data="collabs"),
+            InlineKeyboardButton("📖 README", callback_data="readme"),
+        ],
+        [
+            InlineKeyboardButton("⭐ Star", callback_data="star_repo"),
+            InlineKeyboardButton("🍴 Fork", callback_data="fork_repo"),
+            InlineKeyboardButton("📦 ZIP", callback_data="dl_zip"),
+        ],
+        [
+            InlineKeyboardButton("⚙️ Settings", callback_data="settings"),
+            InlineKeyboardButton("↗️ Open on GitHub", url=html_url),
+        ],
+        [
+            InlineKeyboardButton("📂 Repositories", callback_data="repos:0"),
+            InlineKeyboardButton("🏠 Home", callback_data="home"),
+        ],
+    ])
+    await _send_or_edit(msg_target, text, kb, edit)
 
 
-async def cmd_repos(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return await reject_non_owner(update)
-    await show_repos(update.effective_message, 0, edit=False)
+async def _send_or_edit(msg_target, text: str, kb: InlineKeyboardMarkup | None, edit: bool = True):
+    if edit:
+        try:
+            return await msg_target.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+        except Exception:
+            pass
+    return await msg_target.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
 
 
-async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return await reject_non_owner(update)
-    STATE["awaiting"] = None
-    STATE["rename_target"] = None
-    await update.effective_message.reply_text(
-        "✅ Action cancelled.",
-        reply_markup=main_menu_kb(),
-    )
-
-
-async def show_repos(msg_target, page: int = 0, edit: bool = True):
-    st, data = await gh_request("GET", "/user/repos", params={"per_page": 100, "sort": "updated"})
+async def show_repos(msg_target, uid: int, page: int = 0, edit: bool = True):
+    rec = get_user_record(uid)
+    if not rec:
+        return await _send_or_edit(msg_target, home_text(None, get_sess(uid)), home_kb(None, get_sess(uid)), edit)
+    sess = get_sess(uid)
+    st, data = await gh_req(rec["token"], "GET", "/user/repos", params={"per_page": 100, "sort": "updated"})
     if st != 200 or not isinstance(data, list):
-        text = f"❌ Failed to load repos (HTTP {st}): {data.get('message', 'Error')}"
-        if edit:
-            return await msg_target.edit_text(text, reply_markup=main_menu_kb())
-        return await msg_target.reply_text(text, reply_markup=main_menu_kb())
-
-    STATE["cached_repos"] = data
+        return await _send_or_edit(
+            msg_target,
+            f"❌ Failed to load repos (HTTP {st}): {esc(data.get('message', ''))}",
+            home_kb(rec, sess),
+            edit,
+        )
+    sess["cached_repos"] = data
     per_page = 8
     start = page * per_page
     chunk = data[start:start + per_page]
-
     kb = []
     for idx, r in enumerate(chunk, start=start):
         lock = "🔒" if r.get("private") else "🌐"
         kb.append([InlineKeyboardButton(f"{lock} {r['name']}", callback_data=f"selrepo:{idx}")])
-
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"repos:{page-1}"))
@@ -222,479 +404,755 @@ async def show_repos(msg_target, page: int = 0, edit: bool = True):
         nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"repos:{page+1}"))
     if nav:
         kb.append(nav)
-    kb.append([InlineKeyboardButton("🏠 Menu", callback_data="home")])
+    kb.append([
+        InlineKeyboardButton("➕ New Repo", callback_data="new_repo"),
+        InlineKeyboardButton("🏠 Home", callback_data="home"),
+    ])
+    await _send_or_edit(
+        msg_target,
+        f"📂 <b>Your Repositories</b> ({len(data)} total) — Page {page+1}\nTap a repo to open its dashboard:",
+        InlineKeyboardMarkup(kb),
+        edit,
+    )
 
-    text = f"📂 <b>Your Repositories</b> ({len(data)} total) — Page {page+1}\nTap a repo to open it:"
-    if edit:
-        await msg_target.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
-    else:
-        await msg_target.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
 
-
-async def show_folder(msg_target, folder_path: str = "", edit: bool = True):
-    if not STATE["repo"]:
-        return await show_repos(msg_target, 0, edit=edit)
-
+async def show_folder(msg_target, uid: int, folder_path: str = "", edit: bool = True):
+    rec = get_user_record(uid)
+    sess = get_sess(uid)
     folder_path = folder_path.strip("/")
-    STATE["path"] = folder_path
-    encoded_path = "/".join(quote(p, safe="") for p in folder_path.split("/") if p)
-    endpoint = f"/repos/{STATE['repo']}/contents/{encoded_path}" if encoded_path else f"/repos/{STATE['repo']}/contents"
-    st, data = await gh_request("GET", endpoint, params={"ref": STATE["branch"]})
+    sess["path"] = folder_path
+    enc_path = "/".join(quote(p, safe="") for p in folder_path.split("/") if p)
+    ep = f"/repos/{sess['repo']}/contents/{enc_path}" if enc_path else f"/repos/{sess['repo']}/contents"
+    st, data = await gh_req(rec["token"], "GET", ep, params={"ref": sess["branch"]})
 
     if st == 404:
-        STATE["cached_entries"] = []
-        kb = [[InlineKeyboardButton("🏠 Menu", callback_data="home")]]
-        text = f"🗂 <code>{STATE['repo']}</code> → <code>/{folder_path}</code>\n\n<i>Empty folder or repo. Send a file to upload here!</i>"
-        return await (msg_target.edit_text if edit else msg_target.reply_text)(
-            text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb)
+        sess["cached_entries"] = []
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("⬆️ Upload Files", callback_data="upload_mode"), InlineKeyboardButton("📝 New file", callback_data="new_file")],
+            [InlineKeyboardButton("🧰 Dashboard", callback_data="repo_dash")],
+        ])
+        return await _send_or_edit(
+            msg_target,
+            f"🗂 <code>{esc(sess['repo'])}</code> → <code>/{esc(folder_path)}</code>\n\n<i>Empty folder or repo.</i>",
+            kb, edit,
         )
     if st != 200 or not isinstance(data, list):
-        text = f"❌ Could not browse folder (HTTP {st}): {data.get('message', '')}"
-        return await (msg_target.edit_text if edit else msg_target.reply_text)(
-            text, reply_markup=main_menu_kb()
+        return await _send_or_edit(
+            msg_target,
+            f"❌ Could not browse (HTTP {st}): {esc(data.get('message', ''))}",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🧰 Dashboard", callback_data="repo_dash")]]),
+            edit,
         )
 
     entries = sorted(data, key=lambda e: (0 if e.get("type") == "dir" else 1, e.get("name", "").lower()))
-    STATE["cached_entries"] = entries
-
+    sess["cached_entries"] = entries
     kb = []
-    for idx, e in enumerate(entries[:25]):
+    for idx, e in enumerate(entries[:24]):
         icon = "📁" if e.get("type") == "dir" else "📄"
         kb.append([InlineKeyboardButton(f"{icon} {e['name']}", callback_data=f"entry:{idx}")])
-
     nav = []
     if folder_path:
         parent = "/".join(folder_path.split("/")[:-1])
-        nav.append(InlineKeyboardButton("⬆️ Up", callback_data=f"browse_parent:{parent}"))
-    nav.append(InlineKeyboardButton("🏠 Menu", callback_data="home"))
+        nav.append(InlineKeyboardButton("⬆️ Up", callback_data=f"bparent:{parent}"))
+    nav.append(InlineKeyboardButton("⬆️ Upload", callback_data="upload_mode"))
     kb.append(nav)
-
-    kb.append([InlineKeyboardButton("📂 Set Custom Folder Path", callback_data="set_path")])
-
-    text = (
-        f"🗂 <b>{STATE['repo']}</b> (<code>{STATE['branch']}</code>)\n"
-        f"Path: <code>/{folder_path or ''}</code>\n\n"
-        "<i>Send any file right now to upload/replace into this folder!</i>"
+    kb.append([
+        InlineKeyboardButton("📝 New file", callback_data="new_file"),
+        InlineKeyboardButton("🧰 Dashboard", callback_data="repo_dash"),
+    ])
+    await _send_or_edit(
+        msg_target,
+        f"🗂 <b>{esc(sess['repo'])}</b> (<code>{esc(sess['branch'])}</code>)\nPath: <code>/{esc(folder_path)}</code>",
+        InlineKeyboardMarkup(kb),
+        edit,
     )
-    if edit:
-        await msg_target.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
-    else:
-        await msg_target.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
 
 
-async def show_actions(msg_target, edit: bool = True):
-    if not STATE["repo"]:
-        return await show_repos(msg_target, 0, edit=edit)
-
-    st, wf_data = await gh_request("GET", f"/repos/{STATE['repo']}/actions/workflows")
-    st_r, run_data = await gh_request("GET", f"/repos/{STATE['repo']}/actions/runs", params={"per_page": 3})
-
-    kb = []
-    wfs = (wf_data.get("workflows", []) if st == 200 and isinstance(wf_data, dict) else [])
-    for wf in wfs[:6]:
-        wf_id = wf.get("id")
-        wf_name = wf.get("name", "Workflow")
-        kb.append([InlineKeyboardButton(f"▶️ Run: {wf_name}", callback_data=f"runwf:{wf_id}")])
-
-    runs_text = ""
-    if st_r == 200 and isinstance(run_data, dict):
-        runs = run_data.get("workflow_runs", [])
-        if runs:
-            lines = []
-            for r in runs:
-                concl = r.get("conclusion") or r.get("status") or "queued"
-                emoji = "✅" if concl == "success" else ("❌" if concl == "failure" else "⏳")
-                lines.append(f"{emoji} {r.get('name', 'Run')} — <code>{concl}</code>")
-            runs_text = "\n\n<b>Recent Runs:</b>\n" + "\n".join(lines)
-
-    kb.append([InlineKeyboardButton("🔄 Refresh", callback_data="actions"), InlineKeyboardButton("🏠 Menu", callback_data="home")])
-    text = f"⚡ <b>GitHub Actions — {STATE['repo']}</b>{runs_text}"
-    if edit:
-        await msg_target.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
-    else:
-        await msg_target.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
+async def show_upload_prompt(msg_target, uid: int, is_new_repo: bool = False, edit: bool = True):
+    sess = get_sess(uid)
+    sess["awaiting"] = "upload_queue"
+    sess["temp"]["create_repo_after"] = is_new_repo
+    n = len(sess["pending_files"])
+    done_label = "✅ Done — create repo" if is_new_repo else f"✅ Done — upload ({n})"
+    rows = []
+    if n > 0 or is_new_repo:
+        rows.append([InlineKeyboardButton(done_label, callback_data="upload_done")])
+    rows.append([InlineKeyboardButton("🚫 Cancel", callback_data="upload_cancel")])
+    text = (
+        f"⬆️ <b>Upload Queue</b> — <code>+{n} file(s) pending</code>\n\n"
+        "Send one or more files, OR send a <b>.zip</b> archive.\n"
+        "• Caption = custom destination folder (optional, e.g. <code>api</code>)\n"
+        "• Phone duplicates like <code>index (1).html</code> auto-clean to <code>index.html</code>\n"
+        "• When finished, tap <b>Done</b> to commit ALL files in <b>1 single commit</b>."
+    )
+    await _send_or_edit(msg_target, text, InlineKeyboardMarkup(rows), edit)
 
 
-async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return await reject_non_owner(update)
+# ---------------------------------------------------------------------------
+# Git Tree Bulk Atomic Commit
+# ---------------------------------------------------------------------------
+async def commit_files_atomic(token: str, repo: str, branch: str, files: list[dict], message: str) -> tuple[bool, str]:
+    st_ref, ref_data = await gh_req(token, "GET", f"/repos/{repo}/git/ref/heads/{branch}")
+    if st_ref != 200:
+        return False, f"Branch ref failed (HTTP {st_ref})"
+    head_sha = ref_data["object"]["sha"]
+    st_c0, c0 = await gh_req(token, "GET", f"/repos/{repo}/git/commits/{head_sha}")
+    if st_c0 != 200:
+        return False, f"Head commit read failed (HTTP {st_c0})"
+    base_tree = c0["tree"]["sha"]
 
+    tree_items = []
+    for item in files:
+        st_b, b_data = await gh_req(
+            token, "POST", f"/repos/{repo}/git/blobs",
+            json_body={"content": base64.b64encode(item["bytes"]).decode("ascii"), "encoding": "base64"},
+        )
+        if st_b not in (200, 201):
+            return False, f"Blob failed for {item['path']} (HTTP {st_b}): {b_data.get('message', '')}"
+        tree_items.append({"path": item["path"], "mode": "100644", "type": "blob", "sha": b_data["sha"]})
+
+    st_t, t_data = await gh_req(token, "POST", f"/repos/{repo}/git/trees", json_body={"base_tree": base_tree, "tree": tree_items})
+    if st_t not in (200, 201):
+        return False, f"Tree failed (HTTP {st_t}): {t_data.get('message', '')}"
+
+    st_cm, cm_data = await gh_req(
+        token, "POST", f"/repos/{repo}/git/commits",
+        json_body={"message": message, "tree": t_data["sha"], "parents": [head_sha]},
+    )
+    if st_cm not in (200, 201):
+        return False, f"Commit failed (HTTP {st_cm}): {cm_data.get('message', '')}"
+
+    st_u, u_data = await gh_req(
+        token, "PATCH", f"/repos/{repo}/git/refs/heads/{branch}",
+        json_body={"sha": cm_data["sha"]},
+    )
+    if st_u != 200:
+        return False, f"Ref update failed (HTTP {st_u}): {u_data.get('message', '')}"
+    return True, f"Pushed {len(files)} file(s) in 1 commit (`{cm_data['sha'][:7]}`)"
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    sess = get_sess(uid)
+    sess["awaiting"] = None
+    rec = get_user_record(uid)
+    await update.effective_message.reply_text(home_text(rec, sess), parse_mode=ParseMode.HTML, reply_markup=home_kb(rec, sess))
+
+
+async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    sess = get_sess(uid)
+    sess["awaiting"] = "token"
+    await update.effective_message.reply_text(
+        "🔑 <b>Send your GitHub Classic Token (<code>ghp_...</code>)</b>\n\n"
+        "• Scopes required: <b><code>repo</code></b> + <b><code>workflow</code></b>\n"
+        "• Your message will be <b>auto-deleted</b> immediately after saving.\n"
+        "• Send /cancel to abort.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    delete_user_record(uid)
+    SESSIONS.pop(uid, None)
+    await update.effective_message.reply_text("🚪 Logged out &amp; token wiped.", parse_mode=ParseMode.HTML, reply_markup=home_kb(None, get_sess(uid)))
+
+
+async def cmd_repos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await show_repos(update.effective_message, update.effective_user.id, 0, edit=False)
+
+
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    sess = get_sess(uid)
+    sess["awaiting"] = None
+    sess["pending_files"] = []
+    sess["temp"] = {}
+    await update.effective_message.reply_text("✅ Cancelled.", reply_markup=home_kb(get_user_record(uid), sess))
+
+
+# ---------------------------------------------------------------------------
+# Callback Router
+# ---------------------------------------------------------------------------
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
+    uid = update.effective_user.id
+    rec = get_user_record(uid)
+    sess = get_sess(uid)
     data = q.data or ""
 
+    if data == "login":
+        sess["awaiting"] = "token"
+        return await _send_or_edit(
+            q.message,
+            "🔑 <b>Send your GitHub Classic Token (<code>ghp_...</code>)</b>\n\n"
+            "• Scopes: <b><code>repo</code></b> + <b><code>workflow</code></b>\n"
+            "• Your message is <b>auto-deleted</b> right after saving.\n"
+            "• Send /cancel to abort.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Home", callback_data="home")]]),
+        )
+
+    if data == "token_help":
+        return await _send_or_edit(
+            q.message,
+            "❓ <b>How to get your GitHub Token</b>\n\n"
+            "1. GitHub → Settings → Developer settings → Personal access tokens → <b>Tokens (classic)</b>\n"
+            "2. Click <b>Generate new token (classic)</b>\n"
+            "3. Tick <b>✅ repo</b> and <b>✅ workflow</b>\n"
+            "4. Copy the <code>ghp_...</code> key and tap <b>Connect GitHub</b>.\n\n"
+            f"<i>Active Users: {count_users()}</i>",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Home", callback_data="home")]]),
+        )
+
+    if data == "logout":
+        delete_user_record(uid)
+        SESSIONS.pop(uid, None)
+        return await _send_or_edit(q.message, home_text(None, get_sess(uid)), home_kb(None, get_sess(uid)))
+
     if data == "home":
-        STATE["awaiting"] = None
-        await ensure_owner_login()
-        return await q.message.edit_text(main_menu_text(), parse_mode=ParseMode.HTML, reply_markup=main_menu_kb())
+        sess["awaiting"] = None
+        return await _send_or_edit(q.message, home_text(rec, sess), home_kb(rec, sess))
+
+    if not rec:
+        return await _send_or_edit(q.message, home_text(None, sess), home_kb(None, sess))
 
     if data == "toggle_skip_ci":
-        STATE["skip_ci"] = not STATE["skip_ci"]
-        return await q.message.edit_text(main_menu_text(), parse_mode=ParseMode.HTML, reply_markup=main_menu_kb())
-
-    if data == "help":
-        text = (
-            "❓ <b>How to Use 𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ</b>\n\n"
-            "• <b>Upload / Replace 1 file:</b> Select repo & folder, then send the file directly. "
-            "Phone suffixes like <code>index (1).html</code> are automatically cleaned to <code>index.html</code>.\n"
-            "• <b>Bulk Upload (.zip):</b> Send a <code>.zip</code> file — all files commit in <b>1 single commit</b> "
-            "(safe from GitHub spam flags & Vercel rate limits!).\n"
-            "• <b>[skip ci]:</b> Turn ON when uploading data/notes so CI/Vercel skips unnecessary rebuilds.\n"
-            "• <b>File Options:</b> Tap any file to Download, Rename, or Delete.\n"
-            "• <b>Commands:</b> /start, /repos, /cancel"
-        )
-        return await q.message.edit_text(
-            text, parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menu", callback_data="home")]]),
-        )
+        sess["skip_ci"] = not sess.get("skip_ci", False)
+        return await _send_or_edit(q.message, home_text(rec, sess), home_kb(rec, sess))
 
     if data.startswith("repos:"):
-        page = int(data.split(":")[1])
-        return await show_repos(q.message, page, edit=True)
+        return await show_repos(q.message, uid, int(data.split(":")[1]), edit=True)
 
     if data.startswith("selrepo:"):
         idx = int(data.split(":")[1])
-        repos = STATE["cached_repos"]
-        if 0 <= idx < len(repos):
-            r = repos[idx]
-            STATE["repo"] = r["full_name"]
-            STATE["branch"] = r.get("default_branch", "main")
-            STATE["path"] = ""
-            return await show_folder(q.message, "", edit=True)
+        r = sess["cached_repos"][idx]
+        sess["repo"] = r["full_name"]
+        sess["branch"] = r.get("default_branch", "main")
+        sess["path"] = ""
+        return await render_repo_dashboard(q.message, uid, edit=True)
+
+    if data == "repo_dash":
+        sess["awaiting"] = None
+        return await render_repo_dashboard(q.message, uid, edit=True)
 
     if data == "browse:":
-        return await show_folder(q.message, STATE["path"], edit=True)
+        return await show_folder(q.message, uid, sess.get("path", ""), edit=True)
 
-    if data.startswith("browse_parent:"):
-        parent = data.split(":", 1)[1]
-        return await show_folder(q.message, parent, edit=True)
+    if data.startswith("bparent:"):
+        return await show_folder(q.message, uid, data.split(":", 1)[1], edit=True)
 
-    if data == "set_path":
-        STATE["awaiting"] = "new_folder_path"
-        return await q.message.edit_text(
-            "📂 Send the folder path you want to upload into (e.g. <code>api</code> or <code>.github/workflows</code>).\n"
-            "Send <code>/</code> for root folder, or /cancel to abort.",
-            parse_mode=ParseMode.HTML,
+    if data == "new_repo":
+        sess["awaiting"] = "new_repo_name"
+        return await _send_or_edit(
+            q.message,
+            "➕ <b>Create New Repository</b>\n\nSend repo name (add <code>public</code> for public, default is <b>private</b>):\nExample: <code>my-app</code> or <code>my-app public</code>",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🚫 Cancel", callback_data="home")]]),
         )
+
+    if data == "upload_mode":
+        sess["pending_files"] = []
+        return await show_upload_prompt(q.message, uid, is_new_repo=False, edit=True)
+
+    if data == "upload_cancel":
+        sess["awaiting"] = None
+        sess["pending_files"] = []
+        sess["temp"] = {}
+        return await render_repo_dashboard(q.message, uid, edit=True)
+
+    if data == "upload_done":
+        create_after = bool(sess["temp"].get("create_repo_after"))
+        if create_after:
+            rname = sess["temp"].get("new_repo_name")
+            is_priv = bool(sess["temp"].get("new_repo_private", True))
+            st_r, rd = await gh_req(
+                rec["token"], "POST", "/user/repos",
+                json_body={"name": rname, "private": is_priv, "auto_init": True},
+            )
+            if st_r not in (200, 201):
+                return await _send_or_edit(
+                    q.message,
+                    f"❌ Repo creation failed (HTTP {st_r}): {esc(rd.get('message', ''))}",
+                    home_kb(rec, sess),
+                )
+            sess["repo"] = rd["full_name"]
+            sess["branch"] = rd.get("default_branch", "main")
+            sess["path"] = ""
+
+        files = list(sess["pending_files"])
+        sess["awaiting"] = None
+        sess["pending_files"] = []
+        sess["temp"] = {}
+        if not files:
+            return await render_repo_dashboard(q.message, uid, edit=True)
+
+        await _send_or_edit(q.message, f"⏳ Committing <b>{len(files)} file(s)</b> in 1 atomic commit...", None)
+        ok, info = await commit_files_atomic(
+            rec["token"], sess["repo"], sess["branch"], files,
+            commit_msg(sess, f"Upload {len(files)} file(s)"),
+        )
+        prefix = "✅" if ok else "🚨 GitHub error\n"
+        await q.message.reply_text(f"{prefix} {esc(info)}", parse_mode=ParseMode.HTML)
+        return await render_repo_dashboard(q.message, uid, edit=False)
 
     if data.startswith("entry:"):
         idx = int(data.split(":")[1])
-        entries = STATE["cached_entries"]
-        if 0 <= idx < len(entries):
-            e = entries[idx]
-            if e.get("type") == "dir":
-                return await show_folder(q.message, e["path"], edit=True)
-            kb = [
-                [
-                    InlineKeyboardButton("⬇️ Download", callback_data=f"dl:{idx}"),
-                    InlineKeyboardButton("✏️ Rename", callback_data=f"ren:{idx}"),
-                ],
-                [
-                    InlineKeyboardButton("🗑 Delete", callback_data=f"del_ask:{idx}"),
-                ],
-                [
-                    InlineKeyboardButton("⬅️ Back", callback_data="browse:"),
-                ],
-            ]
-            size_kb = round((e.get("size", 0)) / 1024, 1)
-            return await q.message.edit_text(
-                f"📄 <b>{e['name']}</b>\nPath: <code>{e['path']}</code>\nSize: <code>{size_kb} KB</code>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup(kb),
-            )
+        e = sess["cached_entries"][idx]
+        if e.get("type") == "dir":
+            return await show_folder(q.message, uid, e["path"], edit=True)
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("⬇️ Download", callback_data=f"dl:{idx}"), InlineKeyboardButton("✏️ Rename", callback_data=f"ren:{idx}")],
+            [InlineKeyboardButton("🗑 Delete", callback_data=f"del_ask:{idx}"), InlineKeyboardButton("⬅️ Back", callback_data="browse:")],
+        ])
+        return await _send_or_edit(
+            q.message,
+            f"📄 <b>{esc(e['name'])}</b>\nPath: <code>{esc(e['path'])}</code>\nSize: <code>{round(e.get('size',0)/1024,1)} KB</code>",
+            kb,
+        )
 
     if data.startswith("dl:"):
         idx = int(data.split(":")[1])
-        e = STATE["cached_entries"][idx]
-        st, fdata = await gh_request("GET", f"/repos/{STATE['repo']}/contents/{e['path']}", params={"ref": STATE["branch"]})
-        if st == 200 and fdata.get("content"):
-            raw = base64.b64decode(fdata["content"])
-            bio = io.BytesIO(raw)
+        e = sess["cached_entries"][idx]
+        st, fd = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/contents/{e['path']}", params={"ref": sess["branch"]})
+        if st == 200 and fd.get("content"):
+            bio = io.BytesIO(base64.b64decode(fd["content"]))
             bio.name = e["name"]
-            await q.message.reply_document(document=bio, caption=f"📄 <code>{e['path']}</code>", parse_mode=ParseMode.HTML)
-        elif fdata.get("download_url"):
-            await q.message.reply_text(f"Large file download URL:\n{fdata['download_url']}")
-        else:
-            await q.message.reply_text(f"❌ Download failed (HTTP {st}).")
+            await q.message.reply_document(document=bio, caption=f"📄 <code>{esc(e['path'])}</code>", parse_mode=ParseMode.HTML)
+        elif fd.get("download_url"):
+            await q.message.reply_text(f"Download URL:\n{fd['download_url']}")
         return
 
     if data.startswith("ren:"):
         idx = int(data.split(":")[1])
-        e = STATE["cached_entries"][idx]
-        STATE["awaiting"] = "rename_file"
-        STATE["rename_target"] = e
-        return await q.message.edit_text(
-            f"✏️ Send the new filename for <code>{e['name']}</code> (or /cancel):",
-            parse_mode=ParseMode.HTML,
+        e = sess["cached_entries"][idx]
+        sess["awaiting"] = "rename_file"
+        sess["temp"]["rename_target"] = e
+        return await _send_or_edit(
+            q.message,
+            f"✏️ Send the new filename for <code>{esc(e['name'])}</code> (or /cancel):",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🚫 Cancel", callback_data="browse:")]]),
         )
 
     if data.startswith("del_ask:"):
         idx = int(data.split(":")[1])
-        e = STATE["cached_entries"][idx]
-        kb = [
-            [
-                InlineKeyboardButton("✅ Yes, Delete", callback_data=f"del_ok:{idx}"),
-                InlineKeyboardButton("❌ Cancel", callback_data=f"entry:{idx}"),
-            ]
-        ]
-        return await q.message.edit_text(
-            f"🗑 Confirm delete:\n<code>{e['path']}</code>?",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(kb),
+        e = sess["cached_entries"][idx]
+        return await _send_or_edit(
+            q.message,
+            f"🗑 Confirm delete <code>{esc(e['path'])}</code>?",
+            InlineKeyboardMarkup([[InlineKeyboardButton("✅ Delete", callback_data=f"del_ok:{idx}"), InlineKeyboardButton("❌ Cancel", callback_data=f"entry:{idx}")]]),
         )
 
     if data.startswith("del_ok:"):
         idx = int(data.split(":")[1])
-        e = STATE["cached_entries"][idx]
-        body = {
-            "message": make_commit_msg(f"Delete {e['path']}"),
-            "sha": e["sha"],
-            "branch": STATE["branch"],
-        }
-        st, resp = await gh_request("DELETE", f"/repos/{STATE['repo']}/contents/{e['path']}", json_body=body)
+        e = sess["cached_entries"][idx]
+        st, resp = await gh_req(
+            rec["token"], "DELETE", f"/repos/{sess['repo']}/contents/{e['path']}",
+            json_body={"message": commit_msg(sess, f"Delete {e['path']}"), "sha": e["sha"], "branch": sess["branch"]},
+        )
         if st in (200, 204):
-            await q.message.reply_text(f"✅ Deleted <code>{e['path']}</code>", parse_mode=ParseMode.HTML)
-            return await show_folder(q.message, STATE["path"], edit=True)
-        return await q.message.reply_text(f"❌ Delete failed (HTTP {st}): {resp.get('message', '')}")
+            await q.message.reply_text(f"✅ Deleted <code>{esc(e['path'])}</code>", parse_mode=ParseMode.HTML)
+        else:
+            await q.message.reply_text(f"❌ Delete failed (HTTP {st}): {esc(resp.get('message', ''))}")
+        return await show_folder(q.message, uid, sess.get("path", ""), edit=True)
 
-    if data == "new_repo":
-        STATE["awaiting"] = "new_repo"
-        return await q.message.edit_text(
-            "➕ Send the new repository name (e.g. <code>my-app</code> or <code>my-app private</code>).\n"
-            "Default is <b>private</b>. Send /cancel to abort.",
-            parse_mode=ParseMode.HTML,
+    if data == "new_file":
+        sess["awaiting"] = "new_file_name"
+        return await _send_or_edit(
+            q.message,
+            "📝 Send the file path to create (e.g. <code>notes.txt</code> or <code>src/app.js</code>):",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🚫 Cancel", callback_data="repo_dash")]]),
+        )
+
+    if data == "branches":
+        st, bdata = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/branches")
+        branches = bdata if st == 200 and isinstance(bdata, list) else []
+        sess["cached_branches"] = [b["name"] for b in branches]
+        kb = [[InlineKeyboardButton(("✅ " if b == sess["branch"] else "🌿 ") + b, callback_data=f"selbr:{i}")] for i, b in enumerate(sess["cached_branches"][:15])]
+        kb.append([InlineKeyboardButton("➕ New Branch", callback_data="new_branch"), InlineKeyboardButton("🧰 Dashboard", callback_data="repo_dash")])
+        return await _send_or_edit(q.message, f"🌿 <b>Branches — {esc(sess['repo'])}</b>", InlineKeyboardMarkup(kb))
+
+    if data.startswith("selbr:"):
+        sess["branch"] = sess["cached_branches"][int(data.split(":")[1])]
+        sess["path"] = ""
+        return await render_repo_dashboard(q.message, uid, edit=True)
+
+    if data == "new_branch":
+        sess["awaiting"] = "new_branch"
+        return await _send_or_edit(q.message, f"🌿 Send new branch name (branched from <code>{esc(sess['branch'])}</code>):", InlineKeyboardMarkup([[InlineKeyboardButton("🚫 Cancel", callback_data="branches")]]))
+
+    if data == "commits":
+        st, cdata = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/commits", params={"sha": sess["branch"], "per_page": 8})
+        lines = []
+        if st == 200 and isinstance(cdata, list):
+            for c in cdata:
+                sha = c.get("sha", "")[:7]
+                m = esc((c.get("commit", {}).get("message", "") or "").splitlines()[0][:60])
+                lines.append(f"• <code>{sha}</code> — {m}")
+        text = f"📋 <b>Recent Commits ({esc(sess['branch'])})</b>\n\n" + ("\n".join(lines) or "No commits found.")
+        return await _send_or_edit(q.message, text, InlineKeyboardMarkup([[InlineKeyboardButton("🧰 Dashboard", callback_data="repo_dash")]]))
+
+    if data == "issues":
+        st, idata = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/issues", params={"state": "open", "per_page": 10})
+        items = [i for i in (idata if st == 200 and isinstance(idata, list) else []) if "pull_request" not in i]
+        lines = [f"• <b>#{i['number']}</b> {esc(i['title'][:55])}" for i in items]
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ New Issue", callback_data="new_issue")],
+            [InlineKeyboardButton("🧰 Dashboard", callback_data="repo_dash")],
+        ])
+        return await _send_or_edit(q.message, f"🐛 <b>Open Issues ({len(items)})</b>\n\n" + ("\n".join(lines) or "No open issues."), kb)
+
+    if data == "new_issue":
+        sess["awaiting"] = "new_issue"
+        return await _send_or_edit(q.message, "🐛 Send issue title (optional second line = body):", InlineKeyboardMarkup([[InlineKeyboardButton("🚫 Cancel", callback_data="issues")]]))
+
+    if data == "prs":
+        st, pdata = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/pulls", params={"state": "open", "per_page": 10})
+        items = pdata if st == 200 and isinstance(pdata, list) else []
+        lines = [f"• <b>#{p['number']}</b> {esc(p['title'][:55])}" for p in items]
+        return await _send_or_edit(
+            q.message,
+            f"🔀 <b>Open Pull Requests ({len(items)})</b>\n\n" + ("\n".join(lines) or "No open pull requests."),
+            InlineKeyboardMarkup([[InlineKeyboardButton("🧰 Dashboard", callback_data="repo_dash")]]),
         )
 
     if data == "actions":
-        return await show_actions(q.message, edit=True)
+        st, wf_data = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/actions/workflows")
+        st_r, run_data = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/actions/runs", params={"per_page": 4})
+        wfs = wf_data.get("workflows", []) if st == 200 and isinstance(wf_data, dict) else []
+        sess["cached_wfs"] = wfs
+        kb = [[InlineKeyboardButton(f"▶️ Run: {w['name']}", callback_data=f"runwf:{i}")] for i, w in enumerate(wfs[:6])]
+        runs = run_data.get("workflow_runs", []) if st_r == 200 and isinstance(run_data, dict) else []
+        lines = []
+        for r in runs:
+            concl = r.get("conclusion") or r.get("status") or "queued"
+            em = "✅" if concl == "success" else ("❌" if concl == "failure" else "⏳")
+            lines.append(f"{em} {esc(r.get('name', 'Run'))} — <code>{concl}</code>")
+        kb.append([InlineKeyboardButton("🔄 Refresh", callback_data="actions"), InlineKeyboardButton("🧰 Dashboard", callback_data="repo_dash")])
+        return await _send_or_edit(q.message, "⚡ <b>GitHub Actions</b>\n\n" + ("\n".join(lines) or "No recent runs."), InlineKeyboardMarkup(kb))
 
     if data.startswith("runwf:"):
-        wf_id = data.split(":")[1]
-        st, resp = await gh_request(
-            "POST",
-            f"/repos/{STATE['repo']}/actions/workflows/{wf_id}/dispatches",
-            json_body={"ref": STATE["branch"]},
+        wf = sess["cached_wfs"][int(data.split(":")[1])]
+        st, resp = await gh_req(rec["token"], "POST", f"/repos/{sess['repo']}/actions/workflows/{wf['id']}/dispatches", json_body={"ref": sess["branch"]})
+        await q.message.reply_text("🚀 Workflow triggered!" if st == 204 else f"❌ Failed (HTTP {st}): {esc(resp.get('message', ''))}")
+        return await render_repo_dashboard(q.message, uid, edit=False)
+
+    if data == "releases":
+        st, rdata = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/releases", params={"per_page": 6})
+        items = rdata if st == 200 and isinstance(rdata, list) else []
+        lines = [f"• <code>{esc(r['tag_name'])}</code> — {esc(r.get('name') or '')}" for r in items]
+        return await _send_or_edit(
+            q.message,
+            f"🏷 <b>Releases ({len(items)})</b>\n\n" + ("\n".join(lines) or "No releases yet."),
+            InlineKeyboardMarkup([[InlineKeyboardButton("🧰 Dashboard", callback_data="repo_dash")]]),
         )
-        if st == 204:
-            await q.message.reply_text(f"🚀 Workflow triggered on <code>{STATE['branch']}</code>!", parse_mode=ParseMode.HTML)
+
+    if data == "collabs":
+        st, cdata = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/collaborators")
+        items = cdata if st == 200 and isinstance(cdata, list) else []
+        lines = [f"• @{esc(u['login'])}" for u in items]
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Add Collaborator", callback_data="add_collab")],
+            [InlineKeyboardButton("🧰 Dashboard", callback_data="repo_dash")],
+        ])
+        return await _send_or_edit(q.message, f"👥 <b>Collaborators ({len(items)})</b>\n\n" + ("\n".join(lines) or "None."), kb)
+
+    if data == "add_collab":
+        sess["awaiting"] = "add_collab"
+        return await _send_or_edit(q.message, "👥 Send GitHub username to invite:", InlineKeyboardMarkup([[InlineKeyboardButton("🚫 Cancel", callback_data="collabs")]]))
+
+    if data == "readme":
+        st, rd = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/readme", params={"ref": sess["branch"]})
+        if st == 200 and rd.get("content"):
+            content = base64.b64decode(rd["content"]).decode("utf-8", errors="replace")[:3500]
+            return await _send_or_edit(q.message, f"📖 <b>README.md</b>\n\n<pre>{esc(content)}</pre>", InlineKeyboardMarkup([[InlineKeyboardButton("🧰 Dashboard", callback_data="repo_dash")]]))
+        return await _send_or_edit(q.message, "📖 No README found.", InlineKeyboardMarkup([[InlineKeyboardButton("🧰 Dashboard", callback_data="repo_dash")]]))
+
+    if data == "star_repo":
+        st_c, _ = await gh_req(rec["token"], "GET", f"/user/starred/{sess['repo']}")
+        if st_c == 204:
+            await gh_req(rec["token"], "DELETE", f"/user/starred/{sess['repo']}")
+            await q.message.reply_text("💔 Unstarred repo.")
         else:
-            await q.message.reply_text(f"❌ Trigger failed (HTTP {st}): {resp.get('message', '')}")
-        return await show_actions(q.message, edit=True)
+            await gh_req(rec["token"], "PUT", f"/user/starred/{sess['repo']}")
+            await q.message.reply_text("⭐ Starred repo!")
+        return await render_repo_dashboard(q.message, uid, edit=False)
+
+    if data == "fork_repo":
+        st, resp = await gh_req(rec["token"], "POST", f"/repos/{sess['repo']}/forks")
+        await q.message.reply_text(f"🍴 Forked to <code>{esc(resp.get('full_name', ''))}</code>!" if st in (200, 202) else f"❌ Fork failed (HTTP {st}).", parse_mode=ParseMode.HTML)
+        return
+
+    if data == "dl_zip":
+        await q.message.reply_text("⏳ Downloading repository ZIP...")
+        st, zbytes = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/zipball/{sess['branch']}", raw=True)
+        if st == 200 and zbytes:
+            bio = io.BytesIO(zbytes)
+            bio.name = f"{sess['repo'].split('/')[-1]}-{sess['branch']}.zip"
+            await q.message.reply_document(document=bio, caption=f"📦 <code>{esc(sess['repo'])}</code> ({esc(sess['branch'])})", parse_mode=ParseMode.HTML)
+        else:
+            await q.message.reply_text(f"❌ ZIP download failed (HTTP {st}).")
+        return
+
+    if data == "settings":
+        st, r = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}")
+        is_priv = r.get("private", False) if st == 200 else False
+        vis_btn = "🌐 Make Public" if is_priv else "🔒 Make Private"
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton(vis_btn, callback_data="toggle_vis")],
+            [InlineKeyboardButton("🗑 Delete Repository", callback_data="del_repo_ask")],
+            [InlineKeyboardButton("🧰 Dashboard", callback_data="repo_dash")],
+        ])
+        return await _send_or_edit(q.message, f"⚙️ <b>Settings — {esc(sess['repo'])}</b>\nVisibility: <code>{'Private' if is_priv else 'Public'}</code>", kb)
+
+    if data == "toggle_vis":
+        st, r = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}")
+        new_priv = not r.get("private", False)
+        st2, _ = await gh_req(rec["token"], "PATCH", f"/repos/{sess['repo']}", json_body={"private": new_priv})
+        await q.message.reply_text(f"✅ Repo is now <b>{'Private' if new_priv else 'Public'}</b>." if st2 == 200 else f"❌ Failed (HTTP {st2}).", parse_mode=ParseMode.HTML)
+        return await render_repo_dashboard(q.message, uid, edit=False)
+
+    if data == "del_repo_ask":
+        return await _send_or_edit(
+            q.message,
+            f"⚠️ <b>PERMANENTLY DELETE</b> <code>{esc(sess['repo'])}</code>?\nThis cannot be undone!",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🗑 YES, DELETE", callback_data="del_repo_ok"), InlineKeyboardButton("❌ Cancel", callback_data="settings")]]),
+        )
+
+    if data == "del_repo_ok":
+        st, _ = await gh_req(rec["token"], "DELETE", f"/repos/{sess['repo']}")
+        if st == 204:
+            old = sess["repo"]
+            sess["repo"] = None
+            await q.message.reply_text(f"✅ Deleted <code>{esc(old)}</code>.", parse_mode=ParseMode.HTML)
+            return await show_repos(q.message, uid, 0, edit=False)
+        return await q.message.reply_text(f"❌ Delete failed (HTTP {st}) — check `delete_repo` scope.")
 
 
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return await reject_non_owner(update)
-
-    mode = STATE["awaiting"]
+# ---------------------------------------------------------------------------
+# Text & Document Handlers
+# ---------------------------------------------------------------------------
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    sess = get_sess(uid)
+    mode = sess.get("awaiting")
     txt = (update.effective_message.text or "").strip()
     if not mode:
         return
 
-    if mode == "new_folder_path":
-        STATE["awaiting"] = None
-        clean = "" if txt in ("/", ".", "root") else txt.strip("/")
-        return await show_folder(update.effective_message, clean, edit=False)
-
-    if mode == "new_repo":
-        STATE["awaiting"] = None
-        parts = txt.split()
-        name = re.sub(r"[^A-Za-z0-9._-]", "-", parts[0]).strip("-")
-        is_private = True
-        if len(parts) > 1 and parts[1].lower() == "public":
-            is_private = False
-        st, resp = await gh_request("POST", "/user/repos", json_body={
-            "name": name,
-            "private": is_private,
-            "auto_init": True,
-        })
-        if st in (200, 201):
-            STATE["repo"] = resp["full_name"]
-            STATE["branch"] = resp.get("default_branch", "main")
-            STATE["path"] = ""
-            return await update.effective_message.reply_text(
-                f"✅ Created <code>{resp['full_name']}</code> ({'private' if is_private else 'public'})!",
+    if mode == "token":
+        # Immediately delete user's token message for safety!
+        try:
+            await update.effective_message.delete()
+        except Exception:
+            pass
+        sess["awaiting"] = None
+        if not (txt.startswith("ghp_") or txt.startswith("github_pat_")):
+            return await update.effective_message.chat.send_message(
+                "❌ Invalid token format. Use a GitHub Classic Token starting with <code>ghp_...</code>",
                 parse_mode=ParseMode.HTML,
-                reply_markup=main_menu_kb(),
+                reply_markup=home_kb(get_user_record(uid), sess),
             )
-        return await update.effective_message.reply_text(
-            f"❌ Repo creation failed (HTTP {st}): {resp.get('message', '')}",
-            reply_markup=main_menu_kb(),
+        st, udata = await gh_req(txt, "GET", "/user")
+        if st != 200 or not isinstance(udata, dict) or not udata.get("login"):
+            return await update.effective_message.chat.send_message(
+                f"❌ GitHub rejected token (HTTP {st}). Check token &amp; try again.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=home_kb(get_user_record(uid), sess),
+            )
+        login = udata["login"]
+        save_user_token(uid, login, txt)
+        sess["repo"] = None
+        rec = get_user_record(uid)
+        return await update.effective_message.chat.send_message(
+            f"✅ Connected as <b>@{esc(login)}</b>!\n<i>(Your token message was auto-deleted.)</i>\n\n" + home_text(rec, sess),
+            parse_mode=ParseMode.HTML,
+            reply_markup=home_kb(rec, sess),
         )
 
-    if mode == "rename_file" and STATE["rename_target"]:
-        e = STATE["rename_target"]
-        STATE["awaiting"] = None
-        STATE["rename_target"] = None
+    rec = get_user_record(uid)
+    if not rec:
+        return
+
+    if mode == "new_repo_name":
+        parts = txt.split()
+        rname = re.sub(r"[^A-Za-z0-9._-]", "-", parts[0]).strip("-")
+        is_priv = not (len(parts) > 1 and parts[1].lower() == "public")
+        sess["temp"] = {"new_repo_name": rname, "new_repo_private": is_priv}
+        sess["pending_files"] = []
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Create empty repo", callback_data="upload_done")],
+            [InlineKeyboardButton("🚫 Cancel", callback_data="upload_cancel")],
+        ])
+        sess["awaiting"] = "upload_queue"
+        sess["temp"]["create_repo_after"] = True
+        return await update.effective_message.reply_text(
+            f"➕ Ready to create <code>{esc(rname)}</code> ({'Private' if is_priv else 'Public'}).\n\n"
+            "Send files or a <b>.zip</b> now to include them on creation, or tap <b>Create empty repo</b>:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+
+    if mode == "new_file_name":
+        sess["temp"]["new_file_path"] = txt.strip("/")
+        sess["awaiting"] = "new_file_body"
+        return await update.effective_message.reply_text(f"📝 Now send the content for <code>{esc(sess['temp']['new_file_path'])}</code>:", parse_mode=ParseMode.HTML)
+
+    if mode == "new_file_body":
+        fpath = sess["temp"].pop("new_file_path", "note.txt")
+        sess["awaiting"] = None
+        ok, info = await commit_files_atomic(
+            rec["token"], sess["repo"], sess["branch"],
+            [{"path": fpath, "bytes": txt.encode("utf-8")}],
+            commit_msg(sess, f"Create {fpath}"),
+        )
+        await update.effective_message.reply_text(("✅ " if ok else "❌ ") + esc(info), parse_mode=ParseMode.HTML)
+        return await render_repo_dashboard(update.effective_message, uid, edit=False)
+
+    if mode == "rename_file":
+        e = sess["temp"].pop("rename_target", None)
+        sess["awaiting"] = None
+        if not e:
+            return
         new_name = clean_filename(txt)
         parent = "/".join(e["path"].split("/")[:-1])
         new_path = f"{parent}/{new_name}" if parent else new_name
-
-        st_get, fdata = await gh_request("GET", f"/repos/{STATE['repo']}/contents/{e['path']}", params={"ref": STATE["branch"]})
-        if st_get != 200 or not fdata.get("content"):
-            return await update.effective_message.reply_text(f"❌ Could not read original file (HTTP {st_get}).")
-
-        b64_content = fdata["content"].replace("\n", "")
-        st_put, r_put = await gh_request("PUT", f"/repos/{STATE['repo']}/contents/{new_path}", json_body={
-            "message": make_commit_msg(f"Rename {e['path']} -> {new_path}"),
-            "content": b64_content,
-            "branch": STATE["branch"],
+        st_g, fd = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/contents/{e['path']}", params={"ref": sess["branch"]})
+        if st_g != 200 or not fd.get("content"):
+            return await update.effective_message.reply_text(f"❌ Read failed (HTTP {st_g}).")
+        st_p, _ = await gh_req(rec["token"], "PUT", f"/repos/{sess['repo']}/contents/{new_path}", json_body={
+            "message": commit_msg(sess, f"Rename {e['path']} -> {new_path}"),
+            "content": fd["content"].replace("\n", ""),
+            "branch": sess["branch"],
         })
-        if st_put not in (200, 201):
-            return await update.effective_message.reply_text(f"❌ Rename create failed (HTTP {st_put}): {r_put.get('message', '')}")
+        if st_p in (200, 201):
+            await gh_req(rec["token"], "DELETE", f"/repos/{sess['repo']}/contents/{e['path']}", json_body={
+                "message": commit_msg(sess, f"Remove old {e['path']}"),
+                "sha": e["sha"],
+                "branch": sess["branch"],
+            })
+            await update.effective_message.reply_text(f"✅ Renamed to <code>{esc(new_path)}</code>", parse_mode=ParseMode.HTML)
+        else:
+            await update.effective_message.reply_text(f"❌ Rename failed (HTTP {st_p}).")
+        return await show_folder(update.effective_message, uid, sess.get("path", ""), edit=False)
 
-        st_del, _ = await gh_request("DELETE", f"/repos/{STATE['repo']}/contents/{e['path']}", json_body={
-            "message": make_commit_msg(f"Remove old file after rename: {e['path']}"),
-            "sha": e["sha"],
-            "branch": STATE["branch"],
+    if mode == "new_branch":
+        sess["awaiting"] = None
+        st_ref, ref_d = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/git/ref/heads/{sess['branch']}")
+        if st_ref != 200:
+            return await update.effective_message.reply_text("❌ Failed to read source branch.")
+        st_n, nd = await gh_req(rec["token"], "POST", f"/repos/{sess['repo']}/git/refs", json_body={
+            "ref": f"refs/heads/{txt.strip()}",
+            "sha": ref_d["object"]["sha"],
         })
-        msg = f"✅ Renamed to <code>{new_path}</code>" if st_del in (200, 204) else f"⚠️ Created <code>{new_path}</code>, but old delete returned HTTP {st_del}"
-        await update.effective_message.reply_text(msg, parse_mode=ParseMode.HTML)
-        return await show_folder(update.effective_message, STATE["path"], edit=False)
+        if st_n in (200, 201):
+            sess["branch"] = txt.strip()
+            await update.effective_message.reply_text(f"✅ Created &amp; switched to <code>{esc(sess['branch'])}</code>", parse_mode=ParseMode.HTML)
+        else:
+            await update.effective_message.reply_text(f"❌ Branch failed (HTTP {st_n}): {esc(nd.get('message', ''))}")
+        return await render_repo_dashboard(update.effective_message, uid, edit=False)
+
+    if mode == "new_issue":
+        sess["awaiting"] = None
+        lines = txt.splitlines()
+        title, body = lines[0], "\n".join(lines[1:])
+        st_i, id_d = await gh_req(rec["token"], "POST", f"/repos/{sess['repo']}/issues", json_body={"title": title, "body": body})
+        await update.effective_message.reply_text(f"✅ Created Issue #{id_d.get('number')}" if st_i in (200, 201) else f"❌ Issue failed (HTTP {st_i}).")
+        return await render_repo_dashboard(update.effective_message, uid, edit=False)
+
+    if mode == "add_collab":
+        sess["awaiting"] = None
+        username = txt.lstrip("@").strip()
+        st_c, cd = await gh_req(rec["token"], "PUT", f"/repos/{sess['repo']}/collaborators/{username}")
+        await update.effective_message.reply_text(f"✅ Invited @{esc(username)}!" if st_c in (201, 204) else f"❌ Invite failed (HTTP {st_c}): {esc(cd.get('message', ''))}", parse_mode=ParseMode.HTML)
+        return await render_repo_dashboard(update.effective_message, uid, edit=False)
 
 
-async def upload_single_file(repo: str, branch: str, full_path: str, raw_bytes: bytes) -> tuple[bool, str]:
-    encoded_path = "/".join(quote(p, safe="") for p in full_path.split("/") if p)
-    st_get, existing = await gh_request("GET", f"/repos/{repo}/contents/{encoded_path}", params={"ref": branch})
-    existing_sha = existing.get("sha") if st_get == 200 and isinstance(existing, dict) else None
-    action = "Update" if existing_sha else "Add"
-
-    payload = {
-        "message": make_commit_msg(f"{action} {full_path}"),
-        "content": base64.b64encode(raw_bytes).decode("ascii"),
-        "branch": branch,
-    }
-    if existing_sha:
-        payload["sha"] = existing_sha
-
-    st, resp = await gh_request("PUT", f"/repos/{repo}/contents/{encoded_path}", json_body=payload)
-    if st in (200, 201):
-        return True, f"✅ <b>{action}d:</b> <code>{full_path}</code>"
-    return False, f"❌ Failed (HTTP {st}): {resp.get('message', '')}"
-
-
-async def upload_zip_single_commit(repo: str, branch: str, prefix: str, zip_bytes: bytes) -> tuple[bool, str]:
-    """Commit all files inside a ZIP in ONE single atomic commit via Git Tree API."""
-    st_ref, ref_data = await gh_request("GET", f"/repos/{repo}/git/ref/heads/{branch}")
-    if st_ref != 200:
-        return False, f"❌ Branch ref failed (HTTP {st_ref})"
-    head_sha = ref_data["object"]["sha"]
-
-    st_commit, commit_data = await gh_request("GET", f"/repos/{repo}/git/commits/{head_sha}")
-    if st_commit != 200:
-        return False, f"❌ Commit read failed (HTTP {st_commit})"
-    base_tree_sha = commit_data["tree"]["sha"]
-
-    tree_items = []
-    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-        for info in zf.infolist():
-            if info.is_dir() or info.filename.startswith("__MACOSX/"):
-                continue
-            rel = info.filename.strip("/")
-            parts = [clean_filename(p) if i == len(rel.split("/")) - 1 else p for i, p in enumerate(rel.split("/"))]
-            target_path = "/".join([p for p in [prefix.strip("/")] + parts if p])
-            raw = zf.read(info.filename)
-            st_b, b_data = await gh_request("POST", f"/repos/{repo}/git/blobs", json_body={
-                "content": base64.b64encode(raw).decode("ascii"),
-                "encoding": "base64",
-            })
-            if st_b not in (200, 201):
-                return False, f"❌ Blob upload failed for {target_path} (HTTP {st_b})"
-            tree_items.append({
-                "path": target_path,
-                "mode": "100644",
-                "type": "blob",
-                "sha": b_data["sha"],
-            })
-
-    if not tree_items:
-        return False, "❌ ZIP contained no valid files."
-
-    st_t, t_data = await gh_request("POST", f"/repos/{repo}/git/trees", json_body={
-        "base_tree": base_tree_sha,
-        "tree": tree_items,
-    })
-    if st_t not in (200, 201):
-        return False, f"❌ Tree creation failed (HTTP {st_t})"
-
-    st_c, c_data = await gh_request("POST", f"/repos/{repo}/git/commits", json_body={
-        "message": make_commit_msg(f"Bulk upload {len(tree_items)} files"),
-        "tree": t_data["sha"],
-        "parents": [head_sha],
-    })
-    if st_c not in (200, 201):
-        return False, f"❌ Commit creation failed (HTTP {st_c})"
-
-    st_u, _ = await gh_request("PATCH", f"/repos/{repo}/git/refs/heads/{branch}", json_body={
-        "sha": c_data["sha"],
-    })
-    if st_u != 200:
-        return False, f"❌ Branch update failed (HTTP {st_u})"
-
-    return True, f"✅ <b>Bulk Pushed {len(tree_items)} files in 1 commit!</b>"
-
-
-async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return await reject_non_owner(update)
-    if not STATE["repo"]:
-        return await update.effective_message.reply_text(
-            "📂 Select a repository first using /repos.",
-            reply_markup=main_menu_kb(),
-        )
+async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    rec = get_user_record(uid)
+    sess = get_sess(uid)
+    if not rec:
+        return await update.effective_message.reply_text("🔑 Connect your GitHub token first using /login.")
+    if not sess.get("repo") and not sess["temp"].get("create_repo_after"):
+        return await update.effective_message.reply_text("📂 Select a repository first using /repos.")
 
     doc = update.effective_message.document
     if not doc:
         return
     orig_name = doc.file_name or "file.bin"
     cleaned = clean_filename(orig_name)
-    status_msg = await update.effective_message.reply_text(f"⏳ Uploading <code>{cleaned}</code>...", parse_mode=ParseMode.HTML)
+    prefix = (update.effective_message.caption or sess.get("path") or "").strip().strip("/")
 
     tg_file = await doc.get_file()
-    raw_bytes = bytes(await tg_file.download_as_bytearray())
+    raw = bytes(await tg_file.download_as_bytearray())
 
-    if cleaned.lower().endswith(".zip") and zipfile.is_zipfile(io.BytesIO(raw_bytes)):
-        ok, res_text = await upload_zip_single_commit(STATE["repo"], STATE["branch"], STATE["path"], raw_bytes)
+    added = 0
+    if cleaned.lower().endswith(".zip") and zipfile.is_zipfile(io.BytesIO(raw)):
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir() or info.filename.startswith("__MACOSX/"):
+                    continue
+                parts = [clean_filename(p) if i == len(info.filename.strip("/").split("/")) - 1 else p for i, p in enumerate(info.filename.strip("/").split("/"))]
+                dest = "/".join([p for p in [prefix] + parts if p])
+                sess["pending_files"].append({"path": dest, "bytes": zf.read(info.filename)})
+                added += 1
     else:
-        target = f"{STATE['path'].strip('/')}/{cleaned}" if STATE["path"].strip("/") else cleaned
-        ok, res_text = await upload_single_file(STATE["repo"], STATE["branch"], target, raw_bytes)
+        dest = f"{prefix}/{cleaned}" if prefix else cleaned
+        sess["pending_files"].append({"path": dest, "bytes": raw})
+        added = 1
 
-    renamed_note = f"\n<i>(Auto-cleaned name from <code>{orig_name}</code>)</i>" if cleaned != orig_name else ""
-    await status_msg.edit_text(
-        f"{res_text}{renamed_note}\nRepo: <code>{STATE['repo']}</code> ({STATE['branch']})",
+    # Always show Done / Cancel pending bar just like Github Manager!
+    sess["awaiting"] = "upload_queue"
+    total_p = len(sess["pending_files"])
+    is_new_repo = bool(sess["temp"].get("create_repo_after"))
+    done_lbl = "✅ Done — create repo" if is_new_repo else f"✅ Done — upload ({total_p})"
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(done_lbl, callback_data="upload_done")],
+        [InlineKeyboardButton("🚫 Cancel", callback_data="upload_cancel")],
+    ])
+    await update.effective_message.reply_text(
+        f"✅ <b>+{added} file(s) • {total_p} pending</b>\nSend more files or tap <b>Done</b>.",
         parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🗂 Browse Folder", callback_data="browse:")]]),
+        reply_markup=kb,
     )
 
 
+# ---------------------------------------------------------------------------
+# Health Check Server & Main
+# ---------------------------------------------------------------------------
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"EGO-GITBOT Online")
+        self.wfile.write(b"EGO-GITBOT v2.0 Online")
 
     def log_message(self, format, *args):
         return
 
 
-def start_health_server():
-    server = HTTPServer(("0.0.0.0", PORT), HealthHandler)
-    log.info("Health server listening on port %s", PORT)
-    server.serve_forever()
-
-
 def main():
-    threading.Thread(target=start_health_server, daemon=True).start()
+    init_db()
+    threading.Thread(
+        target=lambda: HTTPServer(("0.0.0.0", PORT), HealthHandler).serve_forever(),
+        daemon=True,
+    ).start()
+
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("login", cmd_login))
+    app.add_handler(CommandHandler("logout", cmd_logout))
     app.add_handler(CommandHandler("repos", cmd_repos))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
-    app.add_handler(CallbackQueryHandler(handle_callback))
-    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.Document.ALL, on_document))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
-    log.info("EGO-GITBOT started — locked strictly to OWNER_ID=%s", OWNER_ID)
+    log.info("EGO-GITBOT v2.0 (Multi-User) started! Health port=%s", PORT)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
