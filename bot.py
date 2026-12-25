@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
-𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ v2.0 — Multi-User Telegram GitHub Manager Bot
+𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ v2.1 — Multi-User Telegram GitHub Manager + Owner Panel
 Built for EGO NETWORKS (@EGOxCORE)
 
 Features:
 - Multi-User Login: Every Telegram user connects their own GitHub token safely
   (token message auto-deleted immediately; stored encrypted-at-rest in SQLite).
+- Owner Panel (locked to OWNER_ID): Set/Clear Start Photo, Video, or GIF banner,
+  Broadcast Text/Photo/Video/GIF to ALL users, and view live user counts.
 - Full Repository Dashboard (Files, Upload Queue, New File, Branches, Commits,
   Issues, Pull Requests, Actions, Releases, Collaborators, README, Star, Fork,
   ZIP Download, Settings, Open on GitHub).
@@ -20,7 +22,6 @@ import base64
 import hashlib
 import hmac
 import io
-import json
 import logging
 import os
 import re
@@ -47,9 +48,10 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
-log = logging.getLogger("EGO-GITBOT-V2")
+log = logging.getLogger("EGO-GITBOT-V2.1")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+OWNER_ID = int(os.getenv("OWNER_ID", "0").strip() or "0")
 PORT = int(os.getenv("PORT", "8080"))
 DB_PATH = os.getenv("DB_PATH", "ego_gitbot.db")
 SECRET_FILE = os.getenv("SECRET_FILE", ".ego_gitbot_secret")
@@ -58,6 +60,7 @@ if not BOT_TOKEN:
     raise SystemExit("ERROR: Set BOT_TOKEN environment variable first.")
 
 GH_API = "https://api.github.com"
+
 
 # ---------------------------------------------------------------------------
 # Lightweight Stdlib At-Rest Token Encryption + SQLite Storage
@@ -125,7 +128,76 @@ def init_db():
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bot_users (
+                user_id INTEGER PRIMARY KEY,
+                first_name TEXT,
+                username TEXT,
+                joined_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+            """
+        )
         conn.commit()
+
+
+def is_owner_id(uid: int) -> bool:
+    return bool(OWNER_ID and uid == OWNER_ID)
+
+
+def touch_bot_user(user):
+    if not user:
+        return
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO bot_users (user_id, first_name, username)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+              first_name=excluded.first_name,
+              username=excluded.username
+            """,
+            (user.id, user.first_name or "", user.username or ""),
+        )
+        conn.commit()
+
+
+def get_all_bot_user_ids() -> list[int]:
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute("SELECT user_id FROM bot_users").fetchall()
+        rows2 = conn.execute("SELECT user_id FROM users").fetchall()
+    return sorted({int(r[0]) for r in rows + rows2})
+
+
+def count_bot_users() -> int:
+    return len(get_all_bot_user_ids())
+
+
+def set_setting(key: str, value: str | None):
+    with sqlite3.connect(DB_PATH) as conn:
+        if value is None:
+            conn.execute("DELETE FROM settings WHERE key=?", (key,))
+        else:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+        conn.commit()
+
+
+def get_setting(key: str) -> str | None:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
 
 
 def save_user_token(user_id: int, gh_login: str, token: str):
@@ -183,11 +255,10 @@ def get_sess(uid: int) -> dict:
             "skip_ci": False,
             "awaiting": None,
             "temp": {},
-            "pending_files": [],  # list of {"path": str, "bytes": bytes}
+            "pending_files": [],
             "cached_repos": [],
             "cached_entries": [],
             "cached_branches": [],
-            "cached_issues": [],
             "cached_wfs": [],
         }
     return SESSIONS[uid]
@@ -214,7 +285,7 @@ def gh_headers(token: str) -> dict:
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "EGO-GitBot/2.0",
+        "User-Agent": "EGO-GitBot/2.1",
     }
 
 
@@ -253,17 +324,17 @@ def commit_msg(sess: dict, msg: str) -> str:
 def home_text(user_rec: dict | None, sess: dict) -> str:
     if not user_rec:
         return (
-            "✦ <b>𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ v2.0 — 𝐌ᴜʟᴛɪ-𝐔sᴇʀ 𝐌ᴀɴᴀɢᴇʀ</b> ✦\n\n"
+            "✦ <b>𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ v2.1 — 𝐌ᴜʟᴛɪ-𝐔sᴇʀ 𝐌ᴀɴᴀɢᴇʀ</b> ✦\n\n"
             "Manage your GitHub repositories, upload files/ZIPs, trigger Actions, "
             "issues, PRs, releases, and more — directly from Telegram.\n\n"
             "🔒 <i>Your token is stored encrypted per-user &amp; your login message is auto-deleted.</i>\n\n"
-            "Tap <b>🔑 Connect GitHub</b> below to get started!\n\n"
+            "Tap <b>🔑 Connect GitHub Token</b> below to get started!\n\n"
             "<b>© 2026 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋs • @EGOxCORE</b>"
         )
     repo_line = f"<code>{esc(sess['repo'])}</code>" if sess.get("repo") else "<i>None selected</i>"
     skip_lbl = "ON ✅" if sess.get("skip_ci") else "OFF"
     return (
-        "✦ <b>𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ v2.0 — 𝐆ɪᴛ𝐇ᴜʙ 𝐌ᴀɴᴀɢᴇʀ</b> ✦\n\n"
+        "✦ <b>𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ v2.1 — 𝐆ɪᴛ𝐇ᴜʙ 𝐌ᴀɴᴀɢᴇʀ</b> ✦\n\n"
         f"▸ <b>𝐀ᴄᴄᴏᴜɴᴛ:</b> <code>@{esc(user_rec['login'])}</code>\n"
         f"▸ <b>𝐑ᴇᴘᴏ:</b> {repo_line}\n"
         f"▸ <b>𝐁ʀᴀɴᴄʜ:</b> <code>{esc(sess['branch'])}</code>\n"
@@ -298,11 +369,65 @@ def home_kb(user_rec: dict | None, sess: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def attach_owner_btn(kb: InlineKeyboardMarkup, uid: int) -> InlineKeyboardMarkup:
+    if not is_owner_id(uid):
+        return kb
+    rows = [list(r) for r in kb.inline_keyboard]
+    rows.append([InlineKeyboardButton("👑 Owner Panel", callback_data="owner_panel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def owner_panel_text() -> str:
+    has_pic = "SET ✅" if get_setting("start_media_id") else "Default (Text)"
+    return (
+        "👑 <b>𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ — 𝐎ᴡɴᴇʀ 𝐏ᴀɴᴇʟ</b>\n\n"
+        f"▸ <b>Total Bot Users:</b> <code>{count_bot_users()}</code>\n"
+        f"▸ <b>GitHub Connected:</b> <code>{count_users()}</code>\n"
+        f"▸ <b>Start Banner/Pic:</b> <code>{has_pic}</code>\n\n"
+        "<i>Choose an owner action below:</i>"
+    )
+
+
+def owner_panel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🖼 Set Start Pic/Video", callback_data="owner_set_media"),
+            InlineKeyboardButton("🗑 Clear Pic", callback_data="owner_clear_media"),
+        ],
+        [
+            InlineKeyboardButton("📢 Broadcast to All", callback_data="owner_broadcast"),
+        ],
+        [
+            InlineKeyboardButton("📊 Refresh Stats", callback_data="owner_panel"),
+            InlineKeyboardButton("🏠 Home", callback_data="home"),
+        ],
+    ])
+
+
+async def _send_or_edit(msg_target, text: str, kb: InlineKeyboardMarkup | None, edit: bool = True):
+    if edit:
+        try:
+            if (
+                getattr(msg_target, "photo", None)
+                or getattr(msg_target, "video", None)
+                or getattr(msg_target, "animation", None)
+            ):
+                return await msg_target.edit_caption(caption=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            return await msg_target.edit_text(
+                text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True
+            )
+        except Exception:
+            pass
+    return await msg_target.reply_text(
+        text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True
+    )
+
+
 async def render_repo_dashboard(msg_target, uid: int, edit: bool = True):
     rec = get_user_record(uid)
-    if not rec:
-        return await _send_or_edit(msg_target, home_text(None, get_sess(uid)), home_kb(None, get_sess(uid)), edit)
     sess = get_sess(uid)
+    if not rec:
+        return await _send_or_edit(msg_target, home_text(None, sess), attach_owner_btn(home_kb(None, sess), uid), edit)
     if not sess.get("repo"):
         return await show_repos(msg_target, uid, 0, edit=edit)
 
@@ -311,7 +436,7 @@ async def render_repo_dashboard(msg_target, uid: int, edit: bool = True):
         return await _send_or_edit(
             msg_target,
             f"❌ Could not load repo (HTTP {st}): {esc(r.get('message', ''))}",
-            home_kb(rec, sess),
+            attach_owner_btn(home_kb(rec, sess), uid),
             edit,
         )
 
@@ -367,26 +492,17 @@ async def render_repo_dashboard(msg_target, uid: int, edit: bool = True):
     await _send_or_edit(msg_target, text, kb, edit)
 
 
-async def _send_or_edit(msg_target, text: str, kb: InlineKeyboardMarkup | None, edit: bool = True):
-    if edit:
-        try:
-            return await msg_target.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
-        except Exception:
-            pass
-    return await msg_target.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
-
-
 async def show_repos(msg_target, uid: int, page: int = 0, edit: bool = True):
     rec = get_user_record(uid)
-    if not rec:
-        return await _send_or_edit(msg_target, home_text(None, get_sess(uid)), home_kb(None, get_sess(uid)), edit)
     sess = get_sess(uid)
+    if not rec:
+        return await _send_or_edit(msg_target, home_text(None, sess), attach_owner_btn(home_kb(None, sess), uid), edit)
     st, data = await gh_req(rec["token"], "GET", "/user/repos", params={"per_page": 100, "sort": "updated"})
     if st != 200 or not isinstance(data, list):
         return await _send_or_edit(
             msg_target,
             f"❌ Failed to load repos (HTTP {st}): {esc(data.get('message', ''))}",
-            home_kb(rec, sess),
+            attach_owner_btn(home_kb(rec, sess), uid),
             edit,
         )
     sess["cached_repos"] = data
@@ -528,21 +644,44 @@ async def commit_files_atomic(token: str, repo: str, branch: str, files: list[di
     )
     if st_u != 200:
         return False, f"Ref update failed (HTTP {st_u}): {u_data.get('message', '')}"
-    return True, f"Pushed {len(files)} file(s) in 1 commit (`{cm_data['sha'][:7]}`)"
+    return True, f"Pushed {len(files)} file(s) in 1 commit ({cm_data['sha'][:7]})"
 
 
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
     uid = update.effective_user.id
     sess = get_sess(uid)
     sess["awaiting"] = None
     rec = get_user_record(uid)
-    await update.effective_message.reply_text(home_text(rec, sess), parse_mode=ParseMode.HTML, reply_markup=home_kb(rec, sess))
+    text = home_text(rec, sess)
+    kb = attach_owner_btn(home_kb(rec, sess), uid)
+    media_id = get_setting("start_media_id")
+    media_type = get_setting("start_media_type") or "photo"
+    if media_id:
+        try:
+            if media_type == "video":
+                return await update.effective_message.reply_video(video=media_id, caption=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            if media_type == "animation":
+                return await update.effective_message.reply_animation(animation=media_id, caption=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            return await update.effective_message.reply_photo(photo=media_id, caption=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        except Exception:
+            pass
+    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def cmd_owner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_owner_id(uid):
+        return await update.effective_message.reply_text("⛔ Owner only command.")
+    get_sess(uid)["awaiting"] = None
+    await update.effective_message.reply_text(owner_panel_text(), parse_mode=ParseMode.HTML, reply_markup=owner_panel_kb())
 
 
 async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
     uid = update.effective_user.id
     sess = get_sess(uid)
     sess["awaiting"] = "token"
@@ -559,10 +698,15 @@ async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     delete_user_record(uid)
     SESSIONS.pop(uid, None)
-    await update.effective_message.reply_text("🚪 Logged out &amp; token wiped.", parse_mode=ParseMode.HTML, reply_markup=home_kb(None, get_sess(uid)))
+    await update.effective_message.reply_text(
+        "🚪 Logged out &amp; token wiped.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=attach_owner_btn(home_kb(None, get_sess(uid)), uid),
+    )
 
 
 async def cmd_repos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
     await show_repos(update.effective_message, update.effective_user.id, 0, edit=False)
 
 
@@ -572,19 +716,54 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sess["awaiting"] = None
     sess["pending_files"] = []
     sess["temp"] = {}
-    await update.effective_message.reply_text("✅ Cancelled.", reply_markup=home_kb(get_user_record(uid), sess))
+    await update.effective_message.reply_text("✅ Cancelled.", reply_markup=attach_owner_btn(home_kb(get_user_record(uid), sess), uid))
 
 
 # ---------------------------------------------------------------------------
 # Callback Router
 # ---------------------------------------------------------------------------
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
     q = update.callback_query
     await q.answer()
     uid = update.effective_user.id
     rec = get_user_record(uid)
     sess = get_sess(uid)
     data = q.data or ""
+
+    if data == "owner_panel":
+        if not is_owner_id(uid):
+            return await q.answer("⛔ Owner only.", show_alert=True)
+        sess["awaiting"] = None
+        return await _send_or_edit(q.message, owner_panel_text(), owner_panel_kb())
+
+    if data == "owner_set_media":
+        if not is_owner_id(uid):
+            return await q.answer("⛔ Owner only.", show_alert=True)
+        sess["awaiting"] = "owner_media"
+        return await _send_or_edit(
+            q.message,
+            "🖼 <b>Send Start Banner</b>\n\nSend any <b>Photo</b>, <b>GIF</b>, or <b>Video</b> now — it will be shown on /start for every user.\nSend /cancel to abort.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🚫 Cancel", callback_data="owner_panel")]]),
+        )
+
+    if data == "owner_clear_media":
+        if not is_owner_id(uid):
+            return await q.answer("⛔ Owner only.", show_alert=True)
+        set_setting("start_media_id", None)
+        set_setting("start_media_type", None)
+        await q.message.reply_text("✅ Start banner cleared (text-only /start restored).")
+        return await _send_or_edit(q.message, owner_panel_text(), owner_panel_kb())
+
+    if data == "owner_broadcast":
+        if not is_owner_id(uid):
+            return await q.answer("⛔ Owner only.", show_alert=True)
+        sess["awaiting"] = "owner_broadcast"
+        return await _send_or_edit(
+            q.message,
+            f"📢 <b>Broadcast to {count_bot_users()} Users</b>\n\nSend any <b>Text</b>, <b>Photo</b>, <b>GIF</b>, or <b>Video</b> (with caption) right now to broadcast to ALL users.\nSend /cancel to abort.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🚫 Cancel", callback_data="owner_panel")]]),
+        )
 
     if data == "login":
         sess["awaiting"] = "token"
@@ -604,26 +783,26 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "1. GitHub → Settings → Developer settings → Personal access tokens → <b>Tokens (classic)</b>\n"
             "2. Click <b>Generate new token (classic)</b>\n"
             "3. Tick <b>✅ repo</b> and <b>✅ workflow</b>\n"
-            "4. Copy the <code>ghp_...</code> key and tap <b>Connect GitHub</b>.\n\n"
-            f"<i>Active Users: {count_users()}</i>",
+            "4. Copy the <code>ghp_...</code> key and tap <b>Connect GitHub Token</b>.\n\n"
+            f"<i>Total Users: {count_bot_users()} • Connected: {count_users()}</i>",
             InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Home", callback_data="home")]]),
         )
 
     if data == "logout":
         delete_user_record(uid)
         SESSIONS.pop(uid, None)
-        return await _send_or_edit(q.message, home_text(None, get_sess(uid)), home_kb(None, get_sess(uid)))
+        return await _send_or_edit(q.message, home_text(None, get_sess(uid)), attach_owner_btn(home_kb(None, get_sess(uid)), uid))
 
     if data == "home":
         sess["awaiting"] = None
-        return await _send_or_edit(q.message, home_text(rec, sess), home_kb(rec, sess))
+        return await _send_or_edit(q.message, home_text(rec, sess), attach_owner_btn(home_kb(rec, sess), uid))
 
     if not rec:
-        return await _send_or_edit(q.message, home_text(None, sess), home_kb(None, sess))
+        return await _send_or_edit(q.message, home_text(None, sess), attach_owner_btn(home_kb(None, sess), uid))
 
     if data == "toggle_skip_ci":
         sess["skip_ci"] = not sess.get("skip_ci", False)
-        return await _send_or_edit(q.message, home_text(rec, sess), home_kb(rec, sess))
+        return await _send_or_edit(q.message, home_text(rec, sess), attach_owner_btn(home_kb(rec, sess), uid))
 
     if data.startswith("repos:"):
         return await show_repos(q.message, uid, int(data.split(":")[1]), edit=True)
@@ -677,7 +856,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return await _send_or_edit(
                     q.message,
                     f"❌ Repo creation failed (HTTP {st_r}): {esc(rd.get('message', ''))}",
-                    home_kb(rec, sess),
+                    attach_owner_btn(home_kb(rec, sess), uid),
                 )
             sess["repo"] = rd["full_name"]
             sess["branch"] = rd.get("default_branch", "main")
@@ -933,9 +1112,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------------------------------------------------------------------------
-# Text & Document Handlers
+# Text, Media & Document Handlers
 # ---------------------------------------------------------------------------
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
     uid = update.effective_user.id
     sess = get_sess(uid)
     mode = sess.get("awaiting")
@@ -943,8 +1123,25 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not mode:
         return
 
+    if mode == "owner_broadcast" and is_owner_id(uid):
+        sess["awaiting"] = None
+        ids = get_all_bot_user_ids()
+        sent = 0
+        failed = 0
+        status = await update.effective_message.reply_text(f"⏳ Broadcasting to {len(ids)} users...")
+        for target_id in ids:
+            try:
+                await update.effective_message.copy(chat_id=target_id)
+                sent += 1
+            except Exception:
+                failed += 1
+        return await status.edit_text(
+            f"📢 <b>Broadcast Complete!</b>\n✅ Sent: <code>{sent}</code>\n❌ Failed: <code>{failed}</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=owner_panel_kb(),
+        )
+
     if mode == "token":
-        # Immediately delete user's token message for safety!
         try:
             await update.effective_message.delete()
         except Exception:
@@ -954,14 +1151,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await update.effective_message.chat.send_message(
                 "❌ Invalid token format. Use a GitHub Classic Token starting with <code>ghp_...</code>",
                 parse_mode=ParseMode.HTML,
-                reply_markup=home_kb(get_user_record(uid), sess),
+                reply_markup=attach_owner_btn(home_kb(get_user_record(uid), sess), uid),
             )
         st, udata = await gh_req(txt, "GET", "/user")
         if st != 200 or not isinstance(udata, dict) or not udata.get("login"):
             return await update.effective_message.chat.send_message(
                 f"❌ GitHub rejected token (HTTP {st}). Check token &amp; try again.",
                 parse_mode=ParseMode.HTML,
-                reply_markup=home_kb(get_user_record(uid), sess),
+                reply_markup=attach_owner_btn(home_kb(get_user_record(uid), sess), uid),
             )
         login = udata["login"]
         save_user_token(uid, login, txt)
@@ -970,7 +1167,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await update.effective_message.chat.send_message(
             f"✅ Connected as <b>@{esc(login)}</b>!\n<i>(Your token message was auto-deleted.)</i>\n\n" + home_text(rec, sess),
             parse_mode=ParseMode.HTML,
-            reply_markup=home_kb(rec, sess),
+            reply_markup=attach_owner_btn(home_kb(rec, sess), uid),
         )
 
     rec = get_user_record(uid)
@@ -981,14 +1178,13 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = txt.split()
         rname = re.sub(r"[^A-Za-z0-9._-]", "-", parts[0]).strip("-")
         is_priv = not (len(parts) > 1 and parts[1].lower() == "public")
-        sess["temp"] = {"new_repo_name": rname, "new_repo_private": is_priv}
+        sess["temp"] = {"new_repo_name": rname, "new_repo_private": is_priv, "create_repo_after": True}
         sess["pending_files"] = []
+        sess["awaiting"] = "upload_queue"
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("✅ Create empty repo", callback_data="upload_done")],
             [InlineKeyboardButton("🚫 Cancel", callback_data="upload_cancel")],
         ])
-        sess["awaiting"] = "upload_queue"
-        sess["temp"]["create_repo_after"] = True
         return await update.effective_message.reply_text(
             f"➕ Ready to create <code>{esc(rname)}</code> ({'Private' if is_priv else 'Public'}).\n\n"
             "Send files or a <b>.zip</b> now to include them on creation, or tap <b>Create empty repo</b>:",
@@ -1071,7 +1267,50 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await render_repo_dashboard(update.effective_message, uid, edit=False)
 
 
+async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_owner_id(uid):
+        return
+    sess = get_sess(uid)
+    mode = sess.get("awaiting")
+    msg = update.effective_message
+    if not msg:
+        return
+
+    if mode == "owner_media":
+        sess["awaiting"] = None
+        if msg.photo:
+            set_setting("start_media_id", msg.photo[-1].file_id)
+            set_setting("start_media_type", "photo")
+        elif msg.video:
+            set_setting("start_media_id", msg.video.file_id)
+            set_setting("start_media_type", "video")
+        elif msg.animation:
+            set_setting("start_media_id", msg.animation.file_id)
+            set_setting("start_media_type", "animation")
+        return await msg.reply_text("✅ Start Banner saved! Run /start to preview.", reply_markup=owner_panel_kb())
+
+    if mode == "owner_broadcast":
+        sess["awaiting"] = None
+        ids = get_all_bot_user_ids()
+        sent = 0
+        failed = 0
+        status = await msg.reply_text(f"⏳ Broadcasting media to {len(ids)} users...")
+        for target_id in ids:
+            try:
+                await msg.copy(chat_id=target_id)
+                sent += 1
+            except Exception:
+                failed += 1
+        return await status.edit_text(
+            f"📢 <b>Broadcast Complete!</b>\n✅ Sent: <code>{sent}</code>\n❌ Failed: <code>{failed}</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=owner_panel_kb(),
+        )
+
+
 async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
     uid = update.effective_user.id
     rec = get_user_record(uid)
     sess = get_sess(uid)
@@ -1096,7 +1335,10 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for info in zf.infolist():
                 if info.is_dir() or info.filename.startswith("__MACOSX/"):
                     continue
-                parts = [clean_filename(p) if i == len(info.filename.strip("/").split("/")) - 1 else p for i, p in enumerate(info.filename.strip("/").split("/"))]
+                parts = [
+                    clean_filename(p) if i == len(info.filename.strip("/").split("/")) - 1 else p
+                    for i, p in enumerate(info.filename.strip("/").split("/"))
+                ]
                 dest = "/".join([p for p in [prefix] + parts if p])
                 sess["pending_files"].append({"path": dest, "bytes": zf.read(info.filename)})
                 added += 1
@@ -1105,7 +1347,6 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         sess["pending_files"].append({"path": dest, "bytes": raw})
         added = 1
 
-    # Always show Done / Cancel pending bar just like Github Manager!
     sess["awaiting"] = "upload_queue"
     total_p = len(sess["pending_files"])
     is_new_repo = bool(sess["temp"].get("create_repo_after"))
@@ -1129,7 +1370,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"EGO-GITBOT v2.0 Online")
+        self.wfile.write(b"EGO-GITBOT v2.1 Online")
 
     def log_message(self, format, *args):
         return
@@ -1144,15 +1385,17 @@ def main():
 
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("owner", cmd_owner))
     app.add_handler(CommandHandler("login", cmd_login))
     app.add_handler(CommandHandler("logout", cmd_logout))
     app.add_handler(CommandHandler("repos", cmd_repos))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.VIDEO | filters.ANIMATION, on_media))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
-    log.info("EGO-GITBOT v2.0 (Multi-User) started! Health port=%s", PORT)
+    log.info("EGO-GITBOT v2.1 (Multi-User + Owner Panel) started! OWNER_ID=%s PORT=%s", OWNER_ID, PORT)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
